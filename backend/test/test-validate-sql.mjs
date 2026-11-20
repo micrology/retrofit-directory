@@ -56,15 +56,56 @@ const FORBIDDEN_SQL_REPLACE_STMT = /\bREPLACE\s+(?:OR\s+\w+\s+)?(?:INTO\b|\w+)/i
  * @param {string} sql
  * @returns {void}
  */
+function hasUnclosedSqlStringLiteral(sql) {
+  const stripped = String(sql || '')
+    .replace(/'(?:''|[^'])*'/g, '')
+    .replace(/"(?:""|[^"])*"/g, '')
+  return /['"]/.test(stripped)
+}
+
+function hasUnbalancedParentheses(maskedSql) {
+  let depth = 0
+  for (const ch of String(maskedSql || '')) {
+    if (ch === '(') depth += 1
+    else if (ch === ')') depth -= 1
+    if (depth < 0) return true
+  }
+  return depth !== 0
+}
+
+function looksLikeIncompleteSql(maskedSql) {
+  const s = String(maskedSql || '').replace(/\s+/g, ' ').trim()
+  if (!s) return true
+  if (!/\bFROM\b/i.test(s)) {
+    if (/^SELECT(\s+DISTINCT)?$/i.test(s)) return true
+    if (/^SELECT\b/i.test(s) && /,\s*$/.test(s)) return true
+  }
+  if (
+    /\b(?:WHERE|HAVING|AND|OR|NOT|LIKE|ILIKE|FROM|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|IN|IS|BETWEEN|CASE|WHEN|THEN|ELSE|SELECT|DISTINCT|ORDER|GROUP|BY|LIMIT|OFFSET|UNION|ALL|WITH|AS)\s*$/i.test(
+      s
+    )
+  ) {
+    return true
+  }
+  if (/[,\(]\s*$/.test(s)) return true
+  if (/(?:=|<>|!=|<=|>=|<|>|\+|\*|\/|%)\s*$/.test(s)) return true
+  return false
+}
+
 function validateSql(sql) {
   const original = String(sql || '')
   const withoutComments = stripSqlComments(original).trim()
   if (!withoutComments) throw new Error('Rejected')
   const single = withoutComments.replace(/;\s*$/, '').trim()
+  if (!single) throw new Error('Rejected')
+  if (hasUnclosedSqlStringLiteral(single)) throw new Error('Rejected')
   const masked = maskSqlStringLiterals(single)
-  if (!single || masked.includes(';')) throw new Error('Rejected')
+  if (masked.includes(';')) throw new Error('Rejected')
   if (!/^(?:WITH|SELECT)\b/i.test(single)) throw new Error('Rejected')
   if (FORBIDDEN_SQL_KEYWORD.test(masked) || FORBIDDEN_SQL_REPLACE_STMT.test(masked)) {
+    throw new Error('Rejected')
+  }
+  if (hasUnbalancedParentheses(masked) || looksLikeIncompleteSql(masked)) {
     throw new Error('Rejected')
   }
 }
@@ -104,6 +145,36 @@ const tests = [
   ['SELECT * FROM orgs INTO outfile', false, 'SELECT INTO'],
   ['CREATE TABLE t(a)', false, 'CREATE'],
   ['SELECTFOO FROM bar', false, 'word boundary check (SELECTFOO)'],
+  ['SELECT DISTINCT org_name FROM orgs_llm WHERE', false, 'trailing WHERE'],
+  ["SELECT org_name FROM orgs_llm WHERE county LIKE", false, 'trailing LIKE'],
+  [
+    "SELECT org_name FROM orgs_llm WHERE county LIKE '%Cambridgeshire",
+    false,
+    'unclosed string',
+  ],
+  [
+    "SELECT org_name FROM orgs_llm WHERE (county LIKE '%x%' OR parish LIKE '%x%'",
+    false,
+    'unbalanced paren',
+  ],
+  [
+    "SELECT org_name FROM orgs_llm WHERE county LIKE '%x%' AND (main_mission_or_remit LI",
+    false,
+    'truncated mid-token Cambridgeshire style',
+  ],
+  ['SELECT org_name,', false, 'trailing comma'],
+  ['SELECT', false, 'bare SELECT'],
+  ['SELECT DISTINCT', false, 'bare SELECT DISTINCT'],
+  [
+    "SELECT org_name FROM orgs_llm WHERE county LIKE '%Cambridgeshire%' ORDER BY org_name ASC",
+    true,
+    'ORDER BY ASC is complete',
+  ],
+  [
+    "SELECT DISTINCT org_name, local_authority, county, postcode, website, contact_email FROM orgs_llm WHERE county LIKE '%Cambridgeshire%' OR local_authority LIKE '%Cambridgeshire%'",
+    true,
+    'complete Cambridgeshire place list',
+  ],
 ]
 
 let fail = 0

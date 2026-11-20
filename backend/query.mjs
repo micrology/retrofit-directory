@@ -125,7 +125,8 @@ $query$
 
 $output_format_instructions$
 `
-const SQL_MAX_TOKENS = 300
+/** Headroom for multi-predicate place/type filters; 300 truncated complex SELECTs. */
+const SQL_MAX_TOKENS = 700
 const ANSWER_MAX_TOKENS = 2000
 const REFORMULATE_MAX_TOKENS = 120
 const ROUTE_MAX_TOKENS = 20
@@ -217,6 +218,20 @@ const GENERIC_PLACE_HINT =
   /^(?:the\s+)?(?:uk|u\.k\.|united kingdom|great britain|britain|england|scotland|wales|northern ireland|europe|london)$/i
 /** Max orgs to append when a homeowner/policy question also names a place. */
 const HOMEOWNER_NEARBY_ORG_LIMIT = 8
+/**
+ * Extra columns added when text-to-SQL returns a bare org_name list so short
+ * place searches include location and contact without a follow-up turn.
+ */
+const ORG_LIST_DETAIL_COLUMNS = [
+  'org_name',
+  'local_authority',
+  'county',
+  'postcode',
+  'website',
+  'contact_email',
+]
+/** Max orgs kept from the previous directory answer for pronoun resolution. */
+const MAX_PRIOR_ORG_NAMES = 12
 
 class UnsafeSqlError extends Error {
   /**
@@ -482,6 +497,8 @@ export async function generateSqlFromQuery(userQuery) {
     - Use only column names listed in the schema. Do not invent columns.
     - Use case-insensitive matching where appropriate (e.g., LIKE '%Manchester%') for text filters.
     - For list-style outputs (especially organisation names), use DISTINCT unless duplicates are explicitly requested.
+    - For place / "which organisations in X" list questions, prefer SELECT DISTINCT org_name, local_authority, county, postcode, website, contact_email (not org_name alone) so the answer can show location and contact without a follow-up. Still use org_name-only lists only when the user explicitly asks just for names.
+    - Keep SQL compact and complete. Prefer a short place OR across local_authority/parish/county/operating_areas. Do not invent long chains of org_main_type LIKE filters for the word "businesses" — treat businesses/companies/organisations as a general directory list unless the user names a specific type (architect, installer, etc.). Never end mid-clause; every LIKE needs a quoted pattern and parentheses must balance.
     - The Directory contains duplicate entries: the same organisation can appear in more than one row. When the user asks to count organisations, count DISTINCT identities with COUNT(DISTINCT org_name) rather than COUNT(*), so each organisation is counted only once. Reserve COUNT(*) for counting raw rows/entries rather than distinct organisations.
     - Never select or filter on columns marked [EMPTY - no data].
     - Use the example values to map the user's terms to the correct column and its stored values. For works_with_* audience columns, a populated cell is usually 'Directly' or 'Indirectly'; filter with col IS NOT NULL AND TRIM(col) != '' rather than assuming 'Yes'.
@@ -735,7 +752,7 @@ export function formatDirectoryAnswer(userQuery, columns, rawResults) {
     return `${intro}\n\n${lines.join('\n')}`
   }
 
-  // Small multi-column result sets: render a structured profile/list.
+  // Multi-column result sets: structured profile/list (including enriched org lists).
   const colCount = Array.isArray(rows[0]) ? rows[0].length : 0
   const colNames =
     Array.isArray(columns) && columns.length === colCount
@@ -743,10 +760,25 @@ export function formatDirectoryAnswer(userQuery, columns, rawResults) {
       : Array.from({ length: colCount }, (_, i) => `Field ${i + 1}`)
 
   // Richer orgs_llm profiles can return many works_with_* fields; still template them.
-  if (rows.length <= 25 && colCount >= 2 && colCount <= 40) {
-    const nameIdx = colNames.findIndex((c) => /^(org_name|name)$/i.test(String(c)))
-    const blocks = rows.map((row) => {
+  // Allow longer lists when the shape is the compact org card (name + place/contact).
+  const nameIdx = colNames.findIndex((c) => /^(org_name|name)$/i.test(String(c)))
+  const isOrgCardShape =
+    nameIdx >= 0 &&
+    colCount >= 2 &&
+    colCount <= 8 &&
+    colNames.every((c) =>
+      /^(org_name|name|local_authority|county|postcode|parish|website|contact_email|org_main_type)$/i.test(
+        String(c)
+      )
+    )
+  const maxTemplateRows = isOrgCardShape ? Math.min(MAX_SQL_RESULT_ROWS, 100) : 25
+
+  if (rows.length <= maxTemplateRows && colCount >= 2 && colCount <= 40) {
+    const useCompactCards = isOrgCardShape && rows.length > 1
+
+    const blocks = rows.map((row, index) => {
       const cells = colNames.map((col, i) => ({
+        key: String(col),
         label: humaniseColumnLabel(col),
         value: formatCellValue(row[i]),
       }))
@@ -754,6 +786,23 @@ export function formatDirectoryAnswer(userQuery, columns, rawResults) {
         nameIdx >= 0 && cells[nameIdx]?.value
           ? cells[nameIdx].value
           : cells.find((c) => c.value)?.value || 'Record'
+
+      if (useCompactCards) {
+        const placeParts = cells
+          .filter((c) =>
+            /^(local_authority|county|postcode|parish)$/i.test(c.key) && c.value
+          )
+          .map((c) => c.value)
+        // De-dupe adjacent repeated place tokens while preserving order.
+        const place = [...new Set(placeParts)].join(', ')
+        const email = cells.find((c) => /^contact_email$/i.test(c.key))?.value || ''
+        const website = cells.find((c) => /^website$/i.test(c.key))?.value || ''
+        const type = cells.find((c) => /^org_main_type$/i.test(c.key))?.value || ''
+        const extras = [type, place, email, website].filter(Boolean)
+        const suffix = extras.length ? ` — ${extras.join(' · ')}` : ''
+        return `${index + 1}. **${title}**${suffix}`
+      }
+
       const details = cells
         .filter((c, i) => c.value && i !== nameIdx)
         .map((c) => `- **${c.label}:** ${c.value}`)
@@ -763,11 +812,251 @@ export function formatDirectoryAnswer(userQuery, columns, rawResults) {
     if (blocks.length === 1) {
       return `${blocks[0]}${caveat ? `\n\n${caveat.trim()}` : ''}`
     }
-    const intro = `There are ${blocks.length} matching records in the Retrofit Directory:${caveat}`
-    return `${intro}\n\n${blocks.join('\n\n')}`
+    const intro =
+      blocks.length >= LONG_LIST_THRESHOLD
+        ? `There are ${blocks.length} matching records in the Retrofit Directory. The full list is below.${caveat}`
+        : `There are ${blocks.length} matching records in the Retrofit Directory:${caveat}`
+    return `${intro}\n\n${blocks.join(useCompactCards ? '\n' : '\n\n')}`
   }
 
   return null
+}
+
+/**
+ * True when assistant text looks like a Retrofit Directory org list/profile answer.
+ * Used to bias multi-turn follow-ups toward the directory route.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isDirectoryAssistantAnswer(text) {
+  const t = String(text || '')
+  if (!t.trim()) return false
+  if (/matching (?:records|organisations|organizations) in the Retrofit Directory/i.test(t)) {
+    return true
+  }
+  if (/No matching organisations were found in the Retrofit Directory/i.test(t)) return true
+  if (/Retrofit Directory/i.test(t) && (/^\s*\d+\.\s+/m.test(t) || /\*\*.+?\*\*/.test(t))) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Pull organisation names from a prior directory-style assistant answer.
+ * Supports numbered lists, bold profile titles, and compact "1. **Name** — …" cards.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function extractOrgNamesFromDirectoryAnswer(text) {
+  const t = String(text || '')
+  if (!t.trim()) return []
+
+  /** @type {string[]} */
+  const names = []
+  const seen = new Set()
+
+  /**
+   * @param {string} raw
+   */
+  const add = (raw) => {
+    let name = String(raw || '')
+      .replace(/\*\*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    // Strip compact-card suffixes: "Name — place · email"
+    name = name.split(/\s+[—–]\s+/)[0].trim()
+    name = name.replace(/\s+[·|]\s+.*$/, '').trim()
+    if (name.length < 2 || name.length > 120) return
+    if (/^(?:there are|no matching|the full list)\b/i.test(name)) return
+    if (/^field\s+\d+$/i.test(name)) return
+    const key = name.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    names.push(name)
+  }
+
+  for (const match of t.matchAll(/^\s*\d+\.\s+(?:\*\*(.+?)\*\*|(.+?))\s*$/gm)) {
+    add(match[1] || match[2] || '')
+  }
+  for (const match of t.matchAll(/^\s*\*\*(.+?)\*\*\s*$/gm)) {
+    add(match[1] || '')
+  }
+  // Profile blocks: **Name** followed by bullet details on later lines.
+  for (const match of t.matchAll(/\*\*(.+?)\*\*\s*(?=\n\s*-\s+\*\*|$)/g)) {
+    add(match[1] || '')
+  }
+
+  return names.slice(0, MAX_PRIOR_ORG_NAMES)
+}
+
+/**
+ * Collect org names from recent assistant turns in the chat transcript.
+ * @param {any[]} messages
+ * @returns {string[]}
+ */
+export function extractPriorOrgNamesFromMessages(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  /** @type {string[]} */
+  const names = []
+  const seen = new Set()
+  // Walk newest → oldest assistant messages (excluding the current user turn).
+  for (let i = list.length - 2; i >= 0; i -= 1) {
+    const message = list[i]
+    if (message?.role !== 'assistant') continue
+    // Keep newlines so numbered org lists parse correctly.
+    const text = extractMessageText(message, { collapseWhitespace: false })
+    if (!isDirectoryAssistantAnswer(text) && !extractOrgNamesFromDirectoryAnswer(text).length) {
+      continue
+    }
+    for (const name of extractOrgNamesFromDirectoryAnswer(text)) {
+      const key = name.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      names.push(name)
+      if (names.length >= MAX_PRIOR_ORG_NAMES) return names
+    }
+  }
+  return names
+}
+
+/**
+ * True when the latest user question looks like a follow-up about listed orgs
+ * (pronouns, ordinals, contact/location attributes) rather than a new topic.
+ * @param {string} userQuery
+ * @returns {boolean}
+ */
+export function isDirectoryFollowUpQuery(userQuery) {
+  const q = String(userQuery || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!q) return false
+  if (isHomeownerJourneyQuery(q)) return false
+
+  if (
+    /\b(?:their|its|them|they|this one|that one|the same|those ones)\b/.test(q) ||
+    /\bthe (?:first|second|third|fourth|fifth|last)(?:\s+one)?\b/.test(q)
+  ) {
+    return true
+  }
+
+  return /\b(?:contact(?:\s+(?:email|details|information|info))?|email address|website|postcode|based|located|where (?:is|are)|tell me more|more (?:info|information|details)|who are they|what do they)\b/.test(
+    q
+  )
+}
+
+/**
+ * Deterministically rewrite pronoun/ordinal directory follow-ups using org names
+ * from the previous answer. Returns null when LLM reformulation should run instead.
+ * @param {string} userQuery
+ * @param {string[]} priorOrgNames
+ * @returns {string | null}
+ */
+export function resolveDirectoryEntityFollowUp(userQuery, priorOrgNames) {
+  const raw = String(userQuery || '').replace(/\s+/g, ' ').trim()
+  const names = Array.isArray(priorOrgNames)
+    ? priorOrgNames.map((n) => String(n || '').trim()).filter(Boolean)
+    : []
+  if (!raw || names.length === 0) return null
+
+  const q = raw.toLowerCase()
+
+  // Already names an org from the prior list — leave as-is (or light pass-through).
+  if (names.some((name) => q.includes(String(name).toLowerCase()))) {
+    return null
+  }
+
+  const hasPronounOrOrdinal =
+    /\b(?:their|its|them|they|this one|that one|the same|those ones)\b/.test(q) ||
+    /\bthe (?:first|second|third|fourth|fifth|last)(?:\s+one)?\b/.test(q)
+  const hasAttributeAsk =
+    /\b(?:contact|email|website|postcode|based|located|where (?:is|are)|tell me more|more (?:info|information|details)|address|phone)\b/.test(
+      q
+    )
+
+  if (!hasPronounOrOrdinal && !hasAttributeAsk) return null
+  // Attribute ask without pronoun is only resolved when a single org is in scope
+  // (e.g. previous answer was one profile). Multi-org bare "contact information?"
+  // is too ambiguous without "their" / ordinal / name.
+  if (!hasPronounOrOrdinal && names.length !== 1) return null
+
+  /** @type {string[]} */
+  let targets = []
+  const ordinalMatch = q.match(
+    /\bthe (first|second|third|fourth|fifth|last)(?:\s+one)?\b/
+  )
+  if (ordinalMatch) {
+    const word = ordinalMatch[1]
+    const indexByWord = {
+      first: 0,
+      second: 1,
+      third: 2,
+      fourth: 3,
+      fifth: 4,
+      last: names.length - 1,
+    }
+    const idx = indexByWord[word]
+    if (idx == null || idx < 0 || idx >= names.length) return null
+    targets = [names[idx]]
+  } else if (names.length === 1) {
+    targets = [names[0]]
+  } else if (hasPronounOrOrdinal) {
+    // "their contact details" after a short list → ask about all listed orgs.
+    targets = names.slice(0, MAX_PRIOR_ORG_NAMES)
+  } else {
+    return null
+  }
+
+  const targetPhrase =
+    targets.length === 1
+      ? targets[0]
+      : targets.length === 2
+        ? `${targets[0]} and ${targets[1]}`
+        : `${targets.slice(0, -1).join(', ')}, and ${targets[targets.length - 1]}`
+
+  if (/\b(?:contact|email)\b/.test(q)) {
+    return `What is the contact information for ${targetPhrase}?`
+  }
+  if (/\bwebsite\b/.test(q)) {
+    return `What is the website for ${targetPhrase}?`
+  }
+  if (/\b(?:where (?:is|are)|based|located|postcode|address)\b/.test(q)) {
+    return targets.length === 1
+      ? `Where is ${targetPhrase} based?`
+      : `Where are ${targetPhrase} based?`
+  }
+  if (/\b(?:tell me more|more (?:info|information|details)|who are they|what do they)\b/.test(q)) {
+    return `Tell me about ${targetPhrase}`
+  }
+  // Generic pronoun follow-up ("and them?", "what about the first one?").
+  if (hasPronounOrOrdinal) {
+    return `Tell me about ${targetPhrase}`
+  }
+  return null
+}
+
+/**
+ * Expand bare `SELECT [DISTINCT] org_name FROM orgs_llm …` into a short profile
+ * projection so place lists include location and contact in one turn.
+ * @param {string} sql
+ * @returns {string}
+ */
+export function enrichOrgNameOnlySelect(sql) {
+  const original = String(sql || '').trim()
+  if (!original) return original
+  if (/\bcount\s*\(/i.test(original)) return original
+  if (/\bwith\b/i.test(original)) return original
+
+  // Only rewrite simple org_name projections from orgs_llm.
+  const match = original.match(
+    /^select\s+(?:distinct\s+)?org_name\s+from\s+"?orgs_llm"?\b([\s\S]*)$/i
+  )
+  if (!match) return original
+
+  const rest = match[1] || ''
+  // If the WHERE/rest already somehow selected more (shouldn't with this match), bail.
+  const cols = ORG_LIST_DETAIL_COLUMNS.join(', ')
+  return `SELECT DISTINCT ${cols} FROM orgs_llm${rest}`
 }
 
 /**
@@ -820,8 +1109,66 @@ export function extractSqlFromLlmOutput(text) {
 }
 
 /**
+ * True when SQL still has an unclosed single- or double-quoted literal.
+ * @param {string} sql
+ * @returns {boolean}
+ */
+function hasUnclosedSqlStringLiteral(sql) {
+  const stripped = String(sql || '')
+    .replace(/'(?:''|[^'])*'/g, '')
+    .replace(/"(?:""|[^"])*"/g, '')
+  return /['"]/.test(stripped)
+}
+
+/**
+ * True when parentheses are unbalanced outside string literals.
+ * @param {string} maskedSql SQL with string literals already masked
+ * @returns {boolean}
+ */
+function hasUnbalancedParentheses(maskedSql) {
+  let depth = 0
+  for (const ch of String(maskedSql || '')) {
+    if (ch === '(') depth += 1
+    else if (ch === ')') depth -= 1
+    if (depth < 0) return true
+  }
+  return depth !== 0
+}
+
+/**
+ * True when the statement looks truncated mid-clause (common when the SQL
+ * model hits maxTokens). Masked SQL should be used so string contents are ignored.
+ * @param {string} maskedSql
+ * @returns {boolean}
+ */
+function looksLikeIncompleteSql(maskedSql) {
+  const s = String(maskedSql || '').replace(/\s+/g, ' ').trim()
+  if (!s) return true
+  // Bare SELECT / SELECT DISTINCT (no projection). SELECT 1 without FROM is valid SQLite.
+  if (!/\bFROM\b/i.test(s)) {
+    if (/^SELECT(\s+DISTINCT)?$/i.test(s)) return true
+    if (/^SELECT\b/i.test(s) && /,\s*$/.test(s)) return true
+  }
+  // Trailing connector / operator / clause keyword with nothing after it.
+  // Note: ASC/DESC are valid statement endings (ORDER BY col ASC).
+  if (
+    /\b(?:WHERE|HAVING|AND|OR|NOT|LIKE|ILIKE|FROM|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|ON|IN|IS|BETWEEN|CASE|WHEN|THEN|ELSE|SELECT|DISTINCT|ORDER|GROUP|BY|LIMIT|OFFSET|UNION|ALL|WITH|AS)\s*$/i.test(
+      s
+    )
+  ) {
+    return true
+  }
+  // Trailing comma or open paren (projection or argument list cut off).
+  if (/[,(\uFF08]\s*$/u.test(s)) return true
+  // Trailing comparison / arithmetic operator.
+  if (/(?:=|<>|!=|<=|>=|<|>|\+|\*|\/|%)\s*$/.test(s)) return true
+  return false
+}
+
+/**
  * Guardrail: allow a single SELECT / WITH…SELECT statement only.
- * Rejects multi-statement SQL, writes, and SQLite admin features.
+ * Rejects multi-statement SQL, writes, SQLite admin features, and incomplete
+ * statements (truncated LLM output, unclosed strings, unbalanced parentheses).
  * String literals are masked so harmless values cannot trip keyword checks.
  * @param {string} sql
  * @returns {void}
@@ -836,8 +1183,16 @@ export function validateSql(sql) {
   // Allow one optional trailing semicolon; reject any other statement separator
   // outside of string literals.
   const single = withoutComments.replace(/;\s*$/, '').trim()
+  if (!single) {
+    throw new UnsafeSqlError(original.slice(0, 120))
+  }
+
+  if (hasUnclosedSqlStringLiteral(single)) {
+    throw new UnsafeSqlError(original.slice(0, 120))
+  }
+
   const masked = maskSqlStringLiterals(single)
-  if (!single || masked.includes(';')) {
+  if (masked.includes(';')) {
     throw new UnsafeSqlError(original.slice(0, 120))
   }
 
@@ -846,6 +1201,10 @@ export function validateSql(sql) {
   }
 
   if (FORBIDDEN_SQL_KEYWORD.test(masked) || FORBIDDEN_SQL_REPLACE_STMT.test(masked)) {
+    throw new UnsafeSqlError(original.slice(0, 120))
+  }
+
+  if (hasUnbalancedParentheses(masked) || looksLikeIncompleteSql(masked)) {
     throw new UnsafeSqlError(original.slice(0, 120))
   }
 }
@@ -899,6 +1258,18 @@ function enforceDistinctForOrgNameLists(sql) {
   return sql.replace(/\bselect\s+/i, 'SELECT DISTINCT ')
 }
 
+/**
+ * Normalise directory SQL: distinct name lists, then enrich bare name lists with
+ * location/contact columns for one-shot answers.
+ * @param {string} sql
+ * @returns {string}
+ */
+function finaliseDirectorySql(sql) {
+  let out = enforceDistinctForOrgNameLists(sql)
+  out = enrichOrgNameOnlySelect(out)
+  return out
+}
+
 // Catch errors from middleware (e.g. PayloadTooLarge from express.json) and return clean JSON.
 app.use((err, req, res, next) => {
   const status = err.status || err.statusCode || 500
@@ -911,18 +1282,21 @@ app.use((err, req, res, next) => {
  * Extract the plain text of a chat message, tolerating both the user shape
  * (`content: [{ query }]`) and the assistant shape (`content: [{ text }]`).
  * @param {any} message
+ * @param {{ collapseWhitespace?: boolean }} [options]
  * @returns {string}
  */
-function extractMessageText(message) {
+function extractMessageText(message, options = {}) {
+  const collapseWhitespace = options.collapseWhitespace !== false
   const content = message?.content
-  if (typeof content === 'string') return content.trim()
+  if (typeof content === 'string') {
+    return collapseWhitespace ? content.replace(/\s+/g, ' ').trim() : content.trim()
+  }
   if (!Array.isArray(content)) return ''
-  return content
+  const joined = content
     .map((block) => (typeof block === 'string' ? block : (block?.query ?? block?.text ?? '')))
     .filter(Boolean)
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+    .join('\n')
+  return collapseWhitespace ? joined.replace(/\s+/g, ' ').trim() : joined.trim()
 }
 
 /**
@@ -963,6 +1337,7 @@ async function reformulateUserQueryToIncludePreviousContext(messages, lastUserMe
 
     Rules:
     - Resolve pronouns and elliptical references (e.g. "and in Manchester?" or "what does that strategy say about ECO?") using the conversation below.
+    - When the assistant previously listed organisations and the user asks about "their" / "its" / "the first one" contact, website, or location, bind the question to those organisation name(s) explicitly.
     - Preserve the user's intent exactly; do not answer the question, add filters, or invent details.
     - If the latest question is already self-contained, return it unchanged.
     - Output ONLY the rewritten question on a single line, with no preface, labels, quotes, or explanation.
@@ -1131,34 +1506,46 @@ export function classifyQueryIntentHeuristic(userQuery) {
   // Homeowner journey / how-to is always policy guidance (not out_of_scope).
   if (isHomeownerJourneyQuery(q)) return 'policy'
 
+  // Policy terms only — avoid bare "eco" (matches org names like "Eco Efficient…")
+  // and bare "what is/are/does" (matches "What is the contact information for …").
   const policyHit =
-    /\b(funding|fund(?:s|ing)?|grant(?:s)?|subsid(?:y|ies)|rebate(?:s)?|eligib(?:le|ility)|regulati(?:on|ons)|legislat(?:ion|e)|polic(?:y|ies)|scheme(?:s)?|strateg(?:y|ies)|guidance|standard(?:s)?|obligation(?:s)?|compliance|eco\s*4?\b|green deal|boiler upgrade|bus\b|heat and buildings|pas\s*2035|ofgem|fuel poverty|epbd|heca|warm home(?:s)?|social housing decarbonisation|trustmark|\bmcs\b|heat pump|insulation|loft insulation|solid wall|cavity wall|draught|epc\b|energy performance|fabric first|whole[- ]house)\b/.test(
+    /\b(funding|fund(?:s|ing)?|grant(?:s)?|subsid(?:y|ies)|rebate(?:s)?|eligib(?:le|ility)|regulati(?:on|ons)|legislat(?:ion|e)|polic(?:y|ies)|scheme(?:s)?|strateg(?:y|ies)|guidance|standard(?:s)?|obligation(?:s)?|compliance|eco\s*4\b|eco4\b|energy company obligation|green deal|boiler upgrade|bus\b|heat and buildings|pas\s*2035|ofgem|fuel poverty|epbd|heca|warm home(?:s)?|social housing decarbonisation|trustmark|\bmcs\b|heat pump|insulation|loft insulation|solid wall|cavity wall|draught|epc\b|energy performance|fabric first|whole[- ]house)\b/.test(
       q
     ) ||
-    /\bwhat (?:is|are|does)\b/.test(q) ||
     /\b(?:define|definition of)\b/.test(q) ||
     /\bis there (?:any )?(?:funding|grant|support|subsidy)\b/.test(q)
 
+  // Directory lookups: org lists/profiles, contacts, locations, and named companies.
   const directoryHit =
-    /\b(organisati(?:on|ons)|organizati(?:on|ons)|\borgs?\b|installer(?:s)?|architect(?:s)?|contractor(?:s)?|consultant(?:s)?|manufacturer(?:s)?|directory)\b/.test(
+    /\b(organisati(?:on|ons)|organizati(?:on|ons)|\borgs?\b|installer(?:s)?|architect(?:s)?|contractor(?:s)?|consultant(?:s)?|manufacturer(?:s)?|directory|company|companies|council|university)\b/.test(
       q
     ) ||
-    /\b(?:who (?:is|are) working|which (?:org|organisation|organization|company|companies|installer|architect)|how many|based in|located in|listed in|tell me about|contact (?:email|details)|website|email address|near(?:est)?\b|within \d+|working on|works on)\b/.test(
+    /\b(?:who (?:is|are) working|which (?:org|organisation|organization|company|companies|installer|architect)|how many|based in|located in|listed in|tell me about|contact(?:\s+(?:email|details|information|info))?|website|email address|near(?:est)?\b|within \d+|working on|works on|where (?:is|are)\b|\bbased\b)\b/.test(
       q
     ) ||
-    /\bin (?:london|manchester|birmingham|bristol|leeds|glasgow|edinburgh|cardiff|belfast|[a-z]+shire)\b/.test(
+    /\b(?:ltd|limited|llp|cic|plc)\b/.test(q) ||
+    /\bin (?:london|manchester|birmingham|bristol|leeds|glasgow|edinburgh|cardiff|belfast|brighton|essex|[a-z]+shire)\b/.test(
       q
     )
 
   if (policyHit && !directoryHit) return 'policy'
   if (directoryHit && !policyHit) return 'directory'
   if (policyHit && directoryHit) {
+    // Named-org profile questions win over generic policy tokens that appear in
+    // company names (e.g. "Eco…") or incidental scheme words in a contact ask.
+    if (
+      /\b(?:ltd|limited|llp|cic|plc)\b/.test(q) ||
+      /\bcontact(?:\s+(?:email|details|information|info))?\b/.test(q) ||
+      /\b(?:website|email address|based in|located in|where (?:is|are)|\bbased\b)\b/.test(q) ||
+      /\btell me about\b/.test(q)
+    ) {
+      return 'directory'
+    }
     // Funding/rules about measures beat org-type words (“heat pump installation”).
     if (
       /\b(funding|fund(?:s|ing)?|grant(?:s)?|subsid|eligib|regulati|legislat|polic(?:y|ies)|scheme|guidance|strateg)/.test(
         q
       ) ||
-      /\bwhat (?:is|are|does)\b/.test(q) ||
       isHomeownerJourneyQuery(q)
     ) {
       return 'policy'
@@ -1174,10 +1561,44 @@ export function classifyQueryIntentHeuristic(userQuery) {
  * Haiku. Defaults to directory on failure so existing organisation queries keep
  * working if the router is unavailable.
  * @param {string} userQuery
+ * @param {{ priorDirectoryAnswer?: boolean, priorOrgNames?: string[] }} [context]
  * @returns {Promise<'directory' | 'policy' | 'out_of_scope'>}
  */
-async function classifyQueryIntent(userQuery) {
+async function classifyQueryIntent(userQuery, context = {}) {
   const heuristic = classifyQueryIntentHeuristic(userQuery)
+
+  // Multi-turn bias: after a directory list/profile, keep org follow-ups on the
+  // directory route even when the heuristic is unsure or lightly policy-tilted.
+  const priorDirectory = Boolean(context.priorDirectoryAnswer)
+  const priorOrgs = Array.isArray(context.priorOrgNames) ? context.priorOrgNames : []
+  const followUp =
+    isDirectoryFollowUpQuery(userQuery) ||
+    (priorOrgs.length > 0 &&
+      priorOrgs.some((name) =>
+        String(userQuery || '')
+          .toLowerCase()
+          .includes(String(name).toLowerCase())
+      ))
+
+  if (
+    priorDirectory &&
+    followUp &&
+    !isHomeownerJourneyQuery(userQuery) &&
+    heuristic !== 'out_of_scope'
+  ) {
+    // Strong pure policy definitions without org reference stay on policy.
+    const strongPolicyOnly =
+      heuristic === 'policy' &&
+      !isDirectoryFollowUpQuery(userQuery) &&
+      !/\b(?:ltd|limited|organisati|organizati|company|contact|email|website|based)\b/i.test(
+        userQuery
+      )
+    if (!strongPolicyOnly) {
+      logAPICalls('Intent classified via directory follow-up bias:', 'directory')
+      return 'directory'
+    }
+  }
+
   if (heuristic) {
     logAPICalls('Intent classified heuristically:', heuristic)
     return heuristic
@@ -1607,11 +2028,30 @@ app.post('/api/query', async (req, res) =>
         throw error
       }
 
-      // If there is previous context, reformulate the user's query to include it.
+      // Multi-turn: recover org names from prior directory answers for entity carry-over.
+      const priorOrgNames = extractPriorOrgNamesFromMessages(messages)
+      let priorDirectoryAnswer = false
       if (messages.length > 1) {
-        userQuery = await reformulateUserQueryToIncludePreviousContext(messages, userQuery)
-        logEntry.reformulatedQuery = userQuery
-        logAPICalls('Reformulated query with context:', userQuery)
+        for (let i = messages.length - 2; i >= 0; i -= 1) {
+          if (messages[i]?.role !== 'assistant') continue
+          const priorText = extractMessageText(messages[i], { collapseWhitespace: false })
+          priorDirectoryAnswer = isDirectoryAssistantAnswer(priorText)
+          break
+        }
+      }
+
+      // Prefer deterministic org-entity rewrite (no model call) before LLM reformulation.
+      if (messages.length > 1) {
+        const entityResolved = resolveDirectoryEntityFollowUp(userQuery, priorOrgNames)
+        if (entityResolved) {
+          userQuery = entityResolved
+          logEntry.reformulatedQuery = userQuery
+          logAPICalls('Resolved directory entity follow-up:', userQuery)
+        } else {
+          userQuery = await reformulateUserQueryToIncludePreviousContext(messages, userQuery)
+          logEntry.reformulatedQuery = userQuery
+          logAPICalls('Reformulated query with context:', userQuery)
+        }
       }
 
       // Sanitise: strip characters that could break prompt string delimiters.
@@ -1634,7 +2074,10 @@ app.post('/api/query', async (req, res) =>
         return respondAndLog({ response: proximity.answer, sources: [] })
       }
 
-      const intent = await classifyQueryIntent(safeQuery)
+      const intent = await classifyQueryIntent(safeQuery, {
+        priorDirectoryAnswer,
+        priorOrgNames,
+      })
       logEntry.route = intent
       logAPICalls('Classified intent:', intent)
 
@@ -1672,60 +2115,86 @@ app.post('/api/query', async (req, res) =>
       const generatedSqlQuery = await generateSqlFromQuery(safeQuery)
       let sqlQuery = extractSqlFromLlmOutput(generatedSqlQuery)
       sqlQuery = alignCanonicalColumnsToLlmView(sqlQuery)
-      sqlQuery = enforceDistinctForOrgNameLists(sqlQuery)
+      sqlQuery = finaliseDirectorySql(sqlQuery)
       logEntry.sqlQuery = sqlQuery
 
-      // Reject anything that isn't a safe SELECT before it touches the database.
-      try {
+      const directorySqlFailureResponse =
+        'I could not complete that directory lookup just now. Please try rephrasing — for example “organisations in Cambridgeshire” or “installers in Bristol”.'
+
+      /**
+       * One repair pass after invalid/incomplete SQL or a SQLite execution error.
+       * @param {string} errorText
+       * @returns {Promise<boolean>}
+       */
+      const tryRepairDirectorySql = async (errorText) => {
+        const repairedSqlRaw = await regenerateSqlFromError(safeQuery, sqlQuery, errorText)
+        sqlQuery = extractSqlFromLlmOutput(repairedSqlRaw)
+        sqlQuery = alignCanonicalColumnsToLlmView(sqlQuery)
+        sqlQuery = finaliseDirectorySql(sqlQuery)
+        logEntry.sqlQuery = sqlQuery
         validateSql(sqlQuery)
-      } catch (error) {
-        if (error instanceof UnsafeSqlError) {
-          logAPICalls('Rejected unsafe or non-SQL model output:', {
-            safeQuery,
-            generatedSqlQuery,
-            sqlQuery,
-          })
-          logEntry.outcome = 'out_of_scope'
-          logEntry.response = OUT_OF_SCOPE_RESPONSE
-          return respondAndLog({ response: OUT_OF_SCOPE_RESPONSE, sources: [] })
-        }
-        throw error
+        const result = await queryDatabase(sqlQuery)
+        logAPICalls('Query repaired after SQL problem:', {
+          safeQuery,
+          errorText,
+          repairedSql: sqlQuery,
+        })
+        return result
       }
 
       let repaired = false
       /** @type {{ columns: string[], rows: any[][] }} */
       let queryResult
+
+      // Reject anything that isn't a safe, complete SELECT before it touches the DB.
+      // Incomplete/truncated model SQL gets one repair attempt rather than a 500.
       try {
-        queryResult = await queryDatabase(sqlQuery)
-      } catch (dbError) {
-        const sqliteErrorText = dbError?.message || String(dbError)
-        const repairedSqlRaw = await regenerateSqlFromError(safeQuery, sqlQuery, sqliteErrorText)
-        sqlQuery = extractSqlFromLlmOutput(repairedSqlRaw)
-        sqlQuery = alignCanonicalColumnsToLlmView(sqlQuery)
-        sqlQuery = enforceDistinctForOrgNameLists(sqlQuery)
-        logEntry.sqlQuery = sqlQuery
-        try {
-          validateSql(sqlQuery)
-        } catch (error) {
-          if (error instanceof UnsafeSqlError) {
-            logAPICalls('Rejected unsafe SQL after repair attempt:', {
-              safeQuery,
-              repairedSqlRaw,
-              sqlQuery,
-            })
-            logEntry.outcome = 'out_of_scope'
-            logEntry.response = OUT_OF_SCOPE_RESPONSE
-            return respondAndLog({ response: OUT_OF_SCOPE_RESPONSE, sources: [] })
-          }
-          throw error
-        }
-        queryResult = await queryDatabase(sqlQuery)
-        repaired = true
-        logAPICalls('Query repaired after initial SQLite error:', {
+        validateSql(sqlQuery)
+      } catch (error) {
+        if (!(error instanceof UnsafeSqlError)) throw error
+        logAPICalls('Initial SQL failed validation; attempting repair:', {
           safeQuery,
-          sqliteErrorText,
-          repairedSql: sqlQuery,
+          generatedSqlQuery,
+          sqlQuery,
         })
+        try {
+          queryResult = await tryRepairDirectorySql(
+            `Generated SQL failed validation (possibly truncated or incomplete): ${sqlQuery}`
+          )
+          repaired = true
+        } catch (repairError) {
+          logAPICalls('Rejected unsafe or non-SQL model output after repair:', {
+            safeQuery,
+            generatedSqlQuery,
+            sqlQuery,
+            repairError: repairError?.message || repairError,
+          })
+          logEntry.outcome = 'error'
+          logEntry.response = directorySqlFailureResponse
+          return respondAndLog({ response: directorySqlFailureResponse, sources: [] })
+        }
+      }
+
+      if (!queryResult) {
+        try {
+          queryResult = await queryDatabase(sqlQuery)
+        } catch (dbError) {
+          const sqliteErrorText = dbError?.message || String(dbError)
+          try {
+            queryResult = await tryRepairDirectorySql(sqliteErrorText)
+            repaired = true
+          } catch (repairError) {
+            logAPICalls('Directory SQL failed after repair attempt:', {
+              safeQuery,
+              sqlQuery,
+              sqliteErrorText,
+              repairError: repairError?.message || repairError,
+            })
+            logEntry.outcome = 'error'
+            logEntry.response = directorySqlFailureResponse
+            return respondAndLog({ response: directorySqlFailureResponse, sources: [] })
+          }
+        }
       }
 
       const { columns, rows: rawResults } = queryResult

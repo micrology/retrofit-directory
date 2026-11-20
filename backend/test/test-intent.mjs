@@ -17,6 +17,13 @@ import {
   isHomeownerJourneyQuery,
   extractPlaceHint,
   enrichPolicySearchQuery,
+  isDirectoryAssistantAnswer,
+  extractOrgNamesFromDirectoryAnswer,
+  extractPriorOrgNamesFromMessages,
+  isDirectoryFollowUpQuery,
+  resolveDirectoryEntityFollowUp,
+  enrichOrgNameOnlySelect,
+  formatDirectoryAnswer,
 } from '../query.mjs'
 
 let fail = 0
@@ -113,6 +120,31 @@ function check(label, cond) {
     classifyQueryIntentHeuristic('Is there an architect near Portsmouth?') === 'directory'
   )
   check(
+    'heuristic directory: contact information follow-up',
+    classifyQueryIntentHeuristic(
+      'What is the contact information for Holistic Engineering Ltd in the UK Retrofit Directory?'
+    ) === 'directory'
+  )
+  check(
+    'heuristic directory: contact information short',
+    classifyQueryIntentHeuristic(
+      'What is the contact information for Holistic Engineering Ltd'
+    ) === 'directory'
+  )
+  check(
+    'heuristic directory: where is org based',
+    classifyQueryIntentHeuristic('Where is Eco Efficient Home Solutions Ltd based?') ===
+      'directory'
+  )
+  check(
+    'heuristic directory: brighton organisations',
+    classifyQueryIntentHeuristic('brighton organisations') === 'directory'
+  )
+  check(
+    'heuristic directory: organisations based in Essex',
+    classifyQueryIntentHeuristic('organisations based in Essex') === 'directory'
+  )
+  check(
     'heuristic out_of_scope: weather',
     classifyQueryIntentHeuristic('What is the weather in Manchester?') === 'out_of_scope'
   )
@@ -131,6 +163,124 @@ function check(label, cond) {
     'enrich is no-op for non-journey',
     enrichPolicySearchQuery('What is ECO4?') === 'What is ECO4?'
   )
+}
+
+// --- directory multi-turn helpers ---
+{
+  const brightonList =
+    'There are 2 matching records in the Retrofit Directory:\n\n' +
+    '1. Holistic Engineering Ltd\n' +
+    '2. Energy Demand Research Centre'
+
+  check('directory answer detected', isDirectoryAssistantAnswer(brightonList))
+  check(
+    'policy answer not directory',
+    !isDirectoryAssistantAnswer('PAS 2035 is the UK specification for retrofit.')
+  )
+
+  const names = extractOrgNamesFromDirectoryAnswer(brightonList)
+  check('extract numbered org names length', names.length === 2)
+  check('extract numbered org name 1', names[0] === 'Holistic Engineering Ltd')
+  check('extract numbered org name 2', names[1] === 'Energy Demand Research Centre')
+
+  const compact =
+    'There are 2 matching records in the Retrofit Directory:\n\n' +
+    '1. **Eco Efficient Home Solutions Ltd** — Harlow, Essex (England) · info@example.com\n' +
+    '2. **Southend-on-Sea City Council** — Southend-on-Sea'
+  const compactNames = extractOrgNamesFromDirectoryAnswer(compact)
+  check('extract compact card names', compactNames[0] === 'Eco Efficient Home Solutions Ltd')
+  check('extract compact card name 2', compactNames[1] === 'Southend-on-Sea City Council')
+
+  const messages = [
+    { role: 'user', content: [{ query: 'brighton organisations' }] },
+    { role: 'assistant', content: [{ text: brightonList }] },
+    { role: 'user', content: [{ query: 'What is their contact information?' }] },
+  ]
+  const prior = extractPriorOrgNamesFromMessages(messages)
+  check('prior orgs from messages', prior.join('|') === names.join('|'))
+
+  check(
+    'follow-up: their contact',
+    isDirectoryFollowUpQuery('What is their contact information?')
+  )
+  check('follow-up: the first one', isDirectoryFollowUpQuery('Where is the first one based?'))
+  check('not follow-up: PAS2035', !isDirectoryFollowUpQuery('What is PAS2035?'))
+
+  check(
+    'resolve their contact',
+    resolveDirectoryEntityFollowUp('What is their contact information?', names) ===
+      'What is the contact information for Holistic Engineering Ltd and Energy Demand Research Centre?'
+  )
+  check(
+    'resolve first one location',
+    resolveDirectoryEntityFollowUp('Where is the first one based?', names) ===
+      'Where is Holistic Engineering Ltd based?'
+  )
+  check(
+    'resolve single-org email',
+    resolveDirectoryEntityFollowUp('email address?', ['Holistic Engineering Ltd']) ===
+      'What is the contact information for Holistic Engineering Ltd?'
+  )
+  check(
+    'resolve skips when name already present',
+    resolveDirectoryEntityFollowUp(
+      'What is the contact information for Holistic Engineering Ltd?',
+      names
+    ) === null
+  )
+}
+
+// --- enrichOrgNameOnlySelect ---
+{
+  const enriched = enrichOrgNameOnlySelect(
+    "SELECT DISTINCT org_name FROM orgs_llm WHERE local_authority LIKE '%Brighton%'"
+  )
+  check(
+    'enrich adds profile columns',
+    /^SELECT DISTINCT org_name, local_authority, county, postcode, website, contact_email FROM orgs_llm WHERE local_authority LIKE '%Brighton%'$/i.test(
+      enriched
+    )
+  )
+  check(
+    'enrich leaves multi-column alone',
+    enrichOrgNameOnlySelect('SELECT org_name, website FROM orgs_llm') ===
+      'SELECT org_name, website FROM orgs_llm'
+  )
+  check(
+    'enrich leaves counts alone',
+    enrichOrgNameOnlySelect('SELECT COUNT(DISTINCT org_name) FROM orgs_llm') ===
+      'SELECT COUNT(DISTINCT org_name) FROM orgs_llm'
+  )
+}
+
+// --- formatDirectoryAnswer compact cards ---
+{
+  const formatted = formatDirectoryAnswer(
+    'brighton organisations',
+    ['org_name', 'local_authority', 'county', 'postcode', 'website', 'contact_email'],
+    [
+      [
+        'Holistic Engineering Ltd',
+        'Brighton and Hove',
+        'East Sussex (England)',
+        'BN1 1AA',
+        'https://example.com',
+        'info@example.com',
+      ],
+      [
+        'Energy Demand Research Centre',
+        'Brighton and Hove',
+        'East Sussex (England)',
+        'BN1 2BB',
+        'https://edrc.example',
+        'hello@edrc.example',
+      ],
+    ]
+  )
+  check('format intro', /There are 2 matching records in the Retrofit Directory:/.test(formatted))
+  check('format compact name', /1\. \*\*Holistic Engineering Ltd\*\*/.test(formatted))
+  check('format includes email', /info@example\.com/.test(formatted))
+  check('format includes place', /Brighton and Hove/.test(formatted))
 }
 
 process.exit(fail)
