@@ -24,6 +24,8 @@ import {
   resolveDirectoryEntityFollowUp,
   enrichOrgNameOnlySelect,
   formatDirectoryAnswer,
+  buildNearFallbackQuery,
+  isEmptyDirectoryResult,
 } from '../query.mjs'
 
 let fail = 0
@@ -281,6 +283,41 @@ function check(label, cond) {
   check('format compact name', /1\. \*\*Holistic Engineering Ltd\*\*/.test(formatted))
   check('format includes email', /info@example\.com/.test(formatted))
   check('format includes place', /Brighton and Hove/.test(formatted))
+}
+
+// --- empty place lookup → near fallback query ---
+{
+  check(
+    'near fallback: organisations in Guildford',
+    buildNearFallbackQuery('Which organisations are in Guildford?') ===
+      'which organisations are near Guildford'
+  )
+  check(
+    'near fallback: based in place',
+    buildNearFallbackQuery('How many organisations are based in Guildford?') ===
+      'which organisations are near Guildford'
+  )
+  check(
+    'near fallback: installers in place',
+    buildNearFallbackQuery('Which installers are in Portsmouth?') ===
+      'which installers are near Portsmouth'
+  )
+  check(
+    'near fallback: skips already-near',
+    buildNearFallbackQuery('Which organisations are near Guildford?') === null
+  )
+  check(
+    'near fallback: skips named org profile',
+    buildNearFallbackQuery('What is the contact information for Holistic Engineering Ltd?') ===
+      null
+  )
+  check(
+    'near fallback: skips nation-scale place',
+    buildNearFallbackQuery('Which organisations are in England?') === null
+  )
+  check('empty result: no rows', isEmptyDirectoryResult([]))
+  check('empty result: zero count', isEmptyDirectoryResult([[0]]))
+  check('empty result: has rows', !isEmptyDirectoryResult([['Acme Ltd']]))
 }
 
 process.exit(fail)

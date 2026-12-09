@@ -1462,6 +1462,140 @@ export function extractPlaceHint(userQuery) {
 }
 
 /**
+ * True when directory SQL returned nothing useful for a place list/count ask
+ * (empty rows, or a single numeric zero).
+ * @param {any[][]} rawResults
+ * @returns {boolean}
+ */
+export function isEmptyDirectoryResult(rawResults) {
+  const rows = Array.isArray(rawResults) ? rawResults : []
+  if (rows.length === 0) return true
+  if (
+    rows.length === 1 &&
+    Array.isArray(rows[0]) &&
+    rows[0].length === 1 &&
+    (rows[0][0] === 0 || rows[0][0] === 0n)
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Build a proximity (“near PLACE”) question when an exact “in PLACE” directory
+ * lookup found no organisations. Returns null when the original question is not
+ * a place list/count, already uses near/nearest language, or has no local place.
+ *
+ * Example: “Which organisations are in Guildford?” → “which organisations are near Guildford”
+ *
+ * @param {string} userQuery
+ * @returns {string | null}
+ */
+export function buildNearFallbackQuery(userQuery) {
+  const raw = String(userQuery || '').replace(/\s+/g, ' ').trim()
+  if (!raw) return null
+
+  // Already a proximity question — tryAnswerProximityQuery handled it upstream.
+  if (
+    /\b(?:nearest|closest|within\s+\d+|in\s+and\s+near|close\s+to)\b/i.test(raw) ||
+    /\bnear(?:\s+to)?\b/i.test(raw)
+  ) {
+    return null
+  }
+
+  // Only fall back for list/count style place searches, not named-org profiles.
+  const isPlaceListOrCount =
+    /\bhow many\b/i.test(raw) ||
+    /\b(?:which|what|list|show|find|any)\b.{0,80}\b(?:organisati|organizati|\borgs?\b|installer|architect|contractor|consultant|manufacturer|compan(?:y|ies)|business)/i.test(
+      raw
+    ) ||
+    /\b(?:organisati|organizati|\borgs?\b|installers?|architects?|contractors?|consultants?|manufacturers?|companies|businesses)\b.{0,40}\b(?:in|based|located)\b/i.test(
+      raw
+    )
+  if (!isPlaceListOrCount) return null
+
+  // Prefer “based/located in” then bare “in PLACE” (not homeowner “house in”).
+  const placePatterns = [
+    /\b(?:based|located|situated)\s+in\s+(.+?)(?:\s*[?.!,;:]|$)/i,
+    /\b(?:organisati(?:on|ons)|organizati(?:on|ons)|\borgs?\b|installers?|architects?|contractors?|consultants?|manufacturers?|companies|businesses)\s+(?:are\s+)?(?:based\s+in|located\s+in|in)\s+(.+?)(?:\s*[?.!,;:]|$)/i,
+    /\bare\s+in\s+(.+?)(?:\s*[?.!,;:]|$)/i,
+    /\bin\s+(.+?)(?:\s*[?.!,;:]|$)/i,
+  ]
+
+  let place = null
+  for (const pattern of placePatterns) {
+    const match = raw.match(pattern)
+    if (!match) continue
+    const capture = (match[2] || match[1] || '').trim()
+    let candidate = capture
+      .replace(/[?.!,;:"']+$/g, '')
+      .replace(/\b(?:please|thanks|thank you|in the directory)\b.*$/i, '')
+      .replace(/^(?:the\s+town\s+of|the\s+city\s+of|the\s+village\s+of|the)\s+/i, '')
+      .trim()
+    candidate = candidate
+      .replace(
+        /\s+(?:and|,)?\s*(?:how|what|which|where|when|with|that|who|please)\b.*$/i,
+        ''
+      )
+      .trim()
+    if (candidate.length < 2 || candidate.length > 60) continue
+    if (GENERIC_PLACE_HINT.test(candidate)) continue
+    if (/\b(?:how|what|which|should|could|would|retrofit|organis|organiz|ltd|limited)\b/i.test(candidate)) {
+      continue
+    }
+    if (/^\d+$/.test(candidate)) continue
+    place = candidate
+    break
+  }
+  if (!place) return null
+
+  // Preserve a specific org type when the user asked for one.
+  const type =
+    (/\binstallers?\b|\binstallation\b/i.test(raw) && 'installers') ||
+    (/\barchitects?\b|\barchitecture\b/i.test(raw) && 'architects') ||
+    (/\bmanufacturers?\b|\bsuppliers?\b/i.test(raw) && 'manufacturers') ||
+    (/\bconsultants?\b|\badvisors?\b|\badvisers?\b/i.test(raw) && 'consultants') ||
+    (/\bcontractors?\b|\bbuilders?\b/i.test(raw) && 'contractors') ||
+    null
+
+  if (type) return `which ${type} are near ${place}`
+  return `which organisations are near ${place}`
+}
+
+/**
+ * After an empty exact place directory lookup, answer via proximity search.
+ * @param {string} userQuery
+ * @param {string} dbPath
+ * @returns {Promise<{
+ *   handled: true,
+ *   answer: string,
+ *   sqlQuery: string,
+ *   rowCount: number,
+ *   nearQuery: string,
+ *   meta?: object,
+ * } | { handled: false }>}
+ */
+export async function tryNearFallbackAfterEmptyDirectory(userQuery, dbPath) {
+  const nearQuery = buildNearFallbackQuery(userQuery)
+  if (!nearQuery) return { handled: false }
+
+  try {
+    const proximity = await tryAnswerProximityQuery(nearQuery, dbPath)
+    if (!proximity.handled) return { handled: false }
+    return {
+      handled: true,
+      answer: proximity.answer,
+      sqlQuery: proximity.sqlQuery,
+      rowCount: proximity.rowCount,
+      nearQuery,
+      meta: proximity.meta,
+    }
+  } catch {
+    return { handled: false }
+  }
+}
+
+/**
  * Expand homeowner questions so KB retrieval prefers consumer journey docs.
  * @param {string} userQuery
  * @returns {string}
@@ -2198,6 +2332,26 @@ app.post('/api/query', async (req, res) =>
       }
 
       const { columns, rows: rawResults } = queryResult
+
+      // Exact “in PLACE” text match found nothing → retry as “near PLACE” proximity.
+      if (isEmptyDirectoryResult(rawResults)) {
+        const nearFallback = await tryNearFallbackAfterEmptyDirectory(safeQuery, DB_PATH)
+        if (nearFallback.handled) {
+          logAPICalls('Empty place lookup; answered via near fallback:', {
+            safeQuery,
+            originalSql: sqlQuery,
+            nearQuery: nearFallback.nearQuery,
+            sqlQuery: nearFallback.sqlQuery,
+            rowCount: nearFallback.rowCount,
+          })
+          logEntry.sqlQuery = [sqlQuery, nearFallback.sqlQuery].filter(Boolean).join('\n')
+          logEntry.rowCount = nearFallback.rowCount
+          logEntry.response = nearFallback.answer
+          logEntry.outcome = repaired ? 'repaired' : 'ok'
+          return respondAndLog({ response: nearFallback.answer, sources: [] })
+        }
+      }
+
       const templated = formatDirectoryAnswer(safeQuery, columns, rawResults)
       const answer =
         templated ??

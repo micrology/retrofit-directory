@@ -26,6 +26,7 @@ import {
   isUnspecifiedUserLocation,
   DEFAULT_NEAR_RADIUS_MILES,
 } from '../lib/proximity.mjs'
+import { tryNearFallbackAfterEmptyDirectory } from '../query.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DB_PATH = path.join(__dirname, '..', 'directory.db')
@@ -147,6 +148,21 @@ function check(label, cond) {
 
   const geoMe = await geocodePlace('me')
   check('geocode me rejects', geoMe === null)
+
+  const emptyInFallback = await tryNearFallbackAfterEmptyDirectory(
+    'Which organisations are in Guildford?',
+    DB_PATH
+  )
+  check('empty-in fallback handled', emptyInFallback.handled === true)
+  check(
+    'empty-in fallback near query',
+    emptyInFallback.nearQuery === 'which organisations are near Guildford'
+  )
+  check('empty-in fallback has orgs or clear empty', typeof emptyInFallback.answer === 'string')
+  check(
+    'empty-in fallback mentions Guildford',
+    /Guildford/i.test(emptyInFallback.answer || '')
+  )
 }
 
 process.exit(fail)

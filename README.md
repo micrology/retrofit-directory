@@ -185,6 +185,8 @@ Oxford”, or “nearest installer to Guildford” are handled **deterministical
 
 Default “near” radius is **25 miles**. Exact “in Wokingham” style questions still
 use text-to-SQL on `local_authority` / `parish` / `county` / `operating_areas`.
+If that exact place match returns no organisations, the server retries as a
+proximity question (e.g. “Which organisations are in Guildford?” → near Guildford).
 Offline checks:
 
 ```bash
