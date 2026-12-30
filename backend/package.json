@@ -18,7 +18,7 @@
     "@aws-sdk/client-bedrock-agent-runtime": "^3.1107.0",
     "@aws-sdk/client-bedrock-runtime": "^3.1095.0",
     "cors": "^2.8.6",
-    "csv-parse": "^7.0.1",
+    "csv-parse": "^7.0.2",
     "express": "^5.2.1",
     "express-rate-limit": "^8.6.1",
     "http-terminator": "^3.2.0",
